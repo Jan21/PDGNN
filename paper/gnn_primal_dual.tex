@@ -1,0 +1,807 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath}
+\usepackage{amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[colorlinks=true,linkcolor=blue,citecolor=blue,urlcolor=blue]{hyperref}
+
+\setlength{\parskip}{0.4em}
+\setlength{\parindent}{0pt}
+
+\newcommand{\Rpos}{\mathbb{R}_{\ge 0}}
+\newcommand{\relu}{\operatorname{relu}}
+\newcommand{\sign}{\operatorname{sign}}
+\newcommand{\Norm}{\operatorname{Norm}}
+\newcommand{\proj}{\operatorname{proj}}
+
+\title{\vspace{-2em}Graph Neural Networks as Parametrized Primal-Dual Solvers\\ for Boolean Satisfiability}
+\author{Jan H\r{u}la \and David Moj\v{z}\'i\v{s}ek}
+\date{}
+
+\begin{document}
+\maketitle
+\vspace{-1.5em}
+
+\begin{abstract}
+Graph neural networks solve some instances of Boolean satisfiability (SAT), but it is unclear which
+algorithm they implement internally. We study this question for a bipartite message-passing network on
+the variable-clause graph, and we ask which parts of the architecture follow from the algebra of the SAT
+constraints. We give a two-level account. At the scalar level the derivation is exact: from the clause
+constraints and the binary condition $x_i^2=1$ we obtain an alternating primal-dual iteration in which a
+dual residual detects feasibility. The lift to vector embeddings is the part the network needs, and we
+place it on the same unit-vector relaxation that underlies the semidefinite treatment of SAT, its
+low-rank Burer-Monteiro factorization, which gives the embedding dimension a principled
+order-of-magnitude scale rather than leaving it as a free choice. We
+then measure the network directly. The unparametrized scalar operator, run as a solver, solves small
+satisfiable formulas and degrades gracefully with size, and raising the embedding dimension monotonically
+lowers this solve-rate. We trace the cause: driving the dual from the decoded scalar residual restores
+high-dimensional solving while rescaling the step does not, so the per-coordinate embedding residual,
+not the dimension itself, is what the bare lifted iteration cannot use. So the lift, not the absence of
+learning, is what breaks the bare operator, and the role of the learned maps is to recover a
+satisfaction-aligned signal from the inner-product geometry. We support this with a parametrization spectrum, with a planted-solution
+stationarity test, and with a linear probe that reads the satisfying assignment, the backbone, and clause
+satisfaction from the embeddings, against a control. A solver-free auxiliary loss built from the scalar
+residual raises the fraction of satisfiable formulas solved, from $0.37$ to $0.51$ on small Selsam-random
+formulas across five seeds, and a read-only dual head can be trained to complementary-slackness behavior at
+no measured cost to solving. We read the trained network as a learned primal-dual iteration on the
+low-rank unit-vector relaxation, not as an exact solver of it: exact dual semantics are not preserved after
+nonlinear parametrization, and standard convergence guarantees do not apply.
+\end{abstract}
+
+\section{Introduction}
+
+Neural networks can predict satisfying assignments for some SAT formulas, and recurrent graph networks
+such as NeuroSAT~\cite{selsam2019neurosat} can extract a satisfying assignment from their internal states
+on satisfiable instances. It is still unclear what computation the network performs across its message-passing
+iterations, and which parts of the architecture are arbitrary versus dictated by the problem. We study
+this in a controlled setting: a single-type variable-clause message-passing network, where the object
+processed is a CNF formula, the quantities updated are per-variable and per-clause embeddings, and the
+measured outcome is whether the decoded assignment satisfies the formula.
+
+We approach the question through optimization. SAT can be written as a system of linear inequalities in
+$\pm 1$ variables, and a feasibility problem with linear constraints has a standard primal-dual
+treatment. We show that a projected primal-dual iteration on this system reproduces the bipartite
+aggregation pattern of SAT GNNs, and we make explicit which later steps are derivations, which are
+modeling decisions, and which are interpretations. The reading is in part post hoc: the architecture
+came first, and we ask how much of it the primal-dual treatment accounts for. We find that the features
+that were chosen empirically, the binary condition $x_i^2=1$, the unit-norm embeddings, and the increase
+of the embedding dimension, are the same ones the optimization view singles out, the first two as exact
+steps of the derivation and the third as the low-rank scale of the unit-vector relaxation, so the
+connection is structural rather than retrofitted. The point is not that a trained network must
+implement primal-dual dynamics, but that the derivation supplies a principled template that the
+trainable architecture instantiates, and a set of measurable quantities, the feasibility residual and
+the iteration velocity, with which the trained network can be analyzed.
+
+We treat the network as a discrete dynamical system whose fixed points encode assignments, so a
+satisfying assignment is a fixed point with no violated clause. Our contribution is specific: we isolate a
+primal-dual template whose linear algebra matches SAT GNNs, we report a feasibility-residual loss derived
+from it that improves solving, and we characterize the change in the iteration dynamics that training
+produces.
+
+\section{Background and problem setting}
+
+We consider a CNF formula with $n$ Boolean variables $x_1,\dots,x_n$ and $m$ clauses $c_1,\dots,c_m$.
+A clause is a disjunction of literals, where a literal is a variable $x_i$ or its negation
+$\bar{x}_i$. We encode truth values as $x_i\in\{-1,+1\}$, with $+1$ for \textsc{true}. Define the
+positive and negative incidence matrices $A^+,A^-\in\{0,1\}^{m\times n}$ by $A^+_{ji}=1$ if $x_i$
+occurs positively in $c_j$ and $A^-_{ji}=1$ if it occurs negatively. The signed incidence matrix is
+$A=A^+-A^-$. The decomposition into $A^+$ and $A^-$ keeps the polarity information that a single signed
+matrix would merge once it is multiplied by clause-dependent states.
+
+\paragraph{SAT as a linear feasibility system.}
+A clause $c_j$ is satisfied when at least one of its literals is true. Under the encoding, a positive
+literal $x_i$ contributes $(1+x_i)/2$ and a negative literal $\bar{x}_i$ contributes $(1-x_i)/2$, so
+the clause is satisfied if and only if
+\begin{equation}
+\sum_{i\in c_j^+}\frac{1+x_i}{2}+\sum_{i\in c_j^-}\frac{1-x_i}{2}\;\ge\;1 .
+\label{eq:sat1}
+\end{equation}
+The left side equals $\tfrac{|c_j|}{2}+\tfrac12\big(\sum_{i\in c_j^+}x_i-\sum_{i\in c_j^-}x_i\big)$,
+so \eqref{eq:sat1} simplifies to $\sum_{i\in c_j^+}x_i-\sum_{i\in c_j^-}x_i\ge 2-|c_j|$. Writing all
+clauses in matrix form with $b_j=2-|c_j|$ gives the system
+\begin{equation}
+(A^+-A^-)\,x\;\ge\;b,\qquad x_i^2=1 \ \text{for all } i .
+\label{eq:feas}
+\end{equation}
+The formula is satisfiable if and only if \eqref{eq:feas} has a solution. For $k$-SAT every entry of
+$b$ equals $2-k$, so $b_j=-1$ for 3-SAT.
+
+\paragraph{The feasibility residual.}
+The signed clause residual
+\begin{equation}
+r_j(x)\;=\;(2-|c_j|)-\big(A^+x-A^-x\big)_j
+\label{eq:resid}
+\end{equation}
+satisfies $r_j(x)>0$ exactly when clause $j$ is violated. We verified this on random 3-SAT at the
+clause-to-variable ratio $4.26$ and on small Selsam-random formulas, over many random assignments, with
+no mismatch, and the property is checked in the released test suite. This residual is the one quantity
+that connects the optimization view to the network, and every supervision and diagnostic signal we use
+is built from it. The residual is exact only on the Boolean cube: it is defined on $\{-1,+1\}^n$, and
+its use inside the relaxed network requires decoding to a $\pm 1$ assignment first, a point we return to
+in Section~4.
+
+\section{Scalar primal-dual iteration}
+
+We treat \eqref{eq:feas} as a feasibility problem with zero objective. We relax the linear inequalities
+with multipliers $\lambda\in\Rpos^{m}$ and enforce the binary condition by projection onto
+$\{x:x_i^2=1\}$. The Lagrangian is $\mathcal{L}(x,\lambda)=\lambda^\top\big(b-(A^+-A^-)x\big)$. If the
+formula is satisfiable, any feasible $x$ gives $\max_{\lambda\ge 0}\mathcal{L}=0$ at $\lambda=0$. If it
+is unsatisfiable, then for every $x\in\{-1,+1\}^n$ some component of $b-(A^+-A^-)x$ is positive, so the
+maximum over $\lambda$ is $+\infty$ by scaling that multiplier. The min-max value therefore detects
+feasibility exactly at the scalar level.
+
+The gradients are $\nabla_x\mathcal{L}=-A^{+\top}\lambda+A^{-\top}\lambda$ and
+$\nabla_\lambda\mathcal{L}=b-A^+x+A^-x$. The alternating projected updates are
+\begin{align}
+x^{(k+1)}&=\proj_{x^2=1}\!\Big(x^{(k)}+\alpha\big(A^{+\top}\lambda^{(k)}-A^{-\top}\lambda^{(k)}\big)\Big),
+\label{eq:scalarx}\\
+\lambda^{(k+1)}&=\big[\lambda^{(k)}+\beta\big(b-A^+x^{(k+1)}+A^-x^{(k+1)}\big)\big]_+ ,
+\label{eq:scalarl}
+\end{align}
+with step sizes $\alpha,\beta>0$, where $[\,\cdot\,]_+$ projects onto $\Rpos^{m}$ and
+$\proj_{x^2=1}$ maps each coordinate to its sign. The dual step in \eqref{eq:scalarl} raises a
+multiplier whenever its clause residual $b-A^+x+A^-x$ is positive, that is whenever the clause is
+violated, and lowers it on satisfied clauses. The primal step in \eqref{eq:scalarx} moves each variable
+in the direction preferred by the clauses with large multipliers. At this scalar stage the penalty
+reading of the multipliers is exact.
+
+This scheme is exact for the nonconvex feasibility problem once we handle $x_i^2=1$ by projection. It is
+not a convex-concave primal-dual method, because the feasible set $\{-1,+1\}^n$ is discrete, so the
+standard convergence theory for convex problems does not apply. The projection $\proj_{x^2=1}$ has only
+two outputs, so a small change in the pre-projection iterate can flip a coordinate, which makes repeated
+sign flips, and therefore chattering, possible. The vector lift in the next section replaces the
+discrete projection by motion on a sphere, which is smoother in practice.
+
+\section{Lift to embeddings and parametrization}
+
+To match existing SAT GNNs we replace scalar states by vector embeddings. Each variable $x_i$ becomes a
+row vector $X_i\in\mathbb{R}^d$ and each multiplier $\lambda_j$ becomes a row vector
+$\Lambda_j\in\mathbb{R}^d$, collected into $X\in\mathbb{R}^{n\times d}$ and
+$\Lambda\in\mathbb{R}^{m\times d}$. We keep the unit constraint as $\|X_i\|=1$ and impose entry-wise
+nonnegativity on $\Lambda$. We then replace the fixed signed maps by learned 2-layer maps
+$f_1,\dots,f_4:\mathbb{R}^d\to\mathbb{R}^d$ with ReLU activations, applied row-wise, and let the clause
+offset be a learnable vector $\hat{B}$:
+\begin{align}
+X^{(k+1)}&=\Norm\!\Big(X^{(k)}+A^{+\top}f_1(\Lambda^{(k)})+A^{-\top}f_2(\Lambda^{(k)})\Big),
+\label{eq:liftx}\\
+\Lambda^{(k+1)}&=\Big[\Lambda^{(k)}+A^{+}f_3(X^{(k+1)})+A^{-}f_4(X^{(k+1)})+\hat{B}\Big]_+ ,
+\label{eq:liftl}
+\end{align}
+where $\Norm(\cdot)$ is row-wise $\ell_2$ normalization and $[\,\cdot\,]_+$ is entry-wise. Choosing
+$f_1(u)=\alpha u$, $f_2(u)=-\alpha u$, $f_3(v)=-\beta v$, $f_4(v)=\beta v$ recovers a fixed linear
+template, so the learned architecture contains the linear primal-dual-inspired update as a special case
+and is strictly more expressive.
+
+The products $A^{+\top}\Lambda$ and $A^{-\top}\Lambda$ in \eqref{eq:liftx} are matrix multiplications:
+row $i$ of $A^{+\top}\Lambda$ sums the embeddings of all clauses in which $x_i$ appears positively. This
+is exactly the clause-to-variable aggregation of a bipartite graph, with polarity split into two
+channels. Symmetrically, $A^+X$ and $A^-X$ in \eqref{eq:liftl} implement variable-to-clause
+aggregation. The incidence structure therefore explains the graph on which messages travel, the two
+directions of information flow, the split into positive and negative channels, the normalization on the
+variable side, and the presence of a clause-dependent bias. None of these requires a neural assumption.
+
+\paragraph{Why lift, and why unit vectors.}
+The lift is not an arbitrary modeling choice. The same vector relaxation underlies the semidefinite
+treatment of SAT: one replaces each Boolean $x_i\in\{-1,+1\}$ by a unit vector $X_i\in\mathbb{R}^d$, and
+every scalar product $x_ix_j$ by an inner product $\langle X_i,X_j\rangle$, which turns the rank-one matrix
+$xx^\top$ into a positive semidefinite matrix $Y=XX^\top$ with unit diagonal $Y_{ii}=\|X_i\|^2=1$. This is
+the constraint $\|X_i\|=1$ we impose, and writing $Y=XX^\top$ with $X\in\mathbb{R}^{n\times d}$ is the
+low-rank factorization of Burer and Monteiro~\cite{burer2003} that the row-vector embedding realizes. Two
+facts make this more than an analogy. First, the dimension is not free: the Barvinok-Pataki
+bound~\cite{barvinok1995,pataki1998} gives a rank $d=O(\sqrt{m})$ at which a low-rank factorization already
+attains the full SDP value, so there is a principled scale for the embedding width rather than an arbitrary
+hyperparameter, and Section~5 measures that the trained network's solving does climb into this regime. Above
+this scale the low-rank factorization landscape is for generic costs free of spurious local
+minima~\cite{boumal2016}, though not unconditionally so~\cite{ocarroll2022}, which is consistent with what
+we observe for the unparametrized operator: raising $d$ alone does not give a solver, and the learned maps are
+what make the lifted landscape usable.
+Second, this exact construction is known to give a working differentiable SAT solver: the
+Goemans-Williamson SDP~\cite{goemans1995} yields the $0.878$ approximation for MAX-2-SAT by unit-vector
+relaxation and hyperplane rounding, and \textsc{SATNet}~\cite{wang2019satnet} solves the low-rank MAX-SAT
+SDP by coordinate descent~\cite{wang2017mixing} inside a learning system. What we connect to the primal-dual iteration is
+this relaxation geometry, the unit-vector state space and its inner-product structure, not a claim that our
+specific update optimizes the MAX-SAT SDP objective. The scalar scheme of Section~3 is the rank-one case of
+the same unit-vector relaxation, and the lift to $d>1$ moves into its low-rank interior. This grounds the
+\emph{variable} embedding. The dual embedding $\Lambda\in\mathbb{R}^{m\times d}$ has no such SDP
+counterpart, the SDP relaxes only the variables, so the dual lift to $d$ dimensions is an architectural
+choice carried over from the primal-dual structure, not a consequence of the relaxation, and we treat it
+as such.
+
+\paragraph{What the lift changes, and what it costs.}
+The lift buys smoothness, the unit sphere replaces the two-point set $\{-1,+1\}$ so the projection no
+longer flips a coordinate discretely, which removes the chattering of the scalar scheme. It also changes
+the object the iteration acts on. The SDP sees variables only through inner products
+$\langle X_i,X_j\rangle$, but the per-coordinate quantity $\hat{B}-A^+X+A^-X$ in \eqref{eq:liftl} is not
+a satisfaction residual: $(A^+X)_j$ sums unit vectors in $\mathbb{R}^d$, and comparing its coordinates to
+a scalar offset broadcast across $d$ is not a per-coordinate violation measure (we make this concrete in
+Section~5). An unparametrized iteration that drives the dual from this per-coordinate quantity loses the
+satisfaction signal as $d$ grows, which is what we observe: the bare operator solves at $d=1$ where the
+residual is exact and degrades monotonically with $d$. The role of the learned maps $f_1,\dots,f_4$ is
+then specific. They are what recovers a satisfaction-aligned signal from the inner-product geometry, the
+operation that the fixed linear template cannot perform. We read the trained GNN as a learned primal-dual
+iteration on the low-rank unit-vector relaxation, not as an exact solver of it, and the experiments below
+locate where that reading holds.
+
+\paragraph{The residual is meaningful on decoded scalars, not on embeddings.}
+The lifted clause update contains a quantity $\hat{B}-A^+X+A^-X$ in $\mathbb{R}^{m\times d}$ that
+resembles the residual \eqref{eq:resid}. It is not a satisfaction residual. The row $(A^+X)_j$ sums
+unit vectors in $\mathbb{R}^d$, and comparing its coordinates to the scalar offset $2-|c_j|$ broadcast
+across $d$ is not a per-coordinate violation measure. The residual is meaningful only on the decoded
+scalar $x_i=2p_i-1$, where $p_i=P(x_i=\textsc{true})$ is read from the assignment head. Any residual or
+complementary-slackness supervision must be built on the decoded scalar residual. This is what the loss
+in Section~5 does.
+
+\paragraph{Relation to NeuroSAT.}
+NeuroSAT~\cite{selsam2019neurosat} operates on a literal-clause graph, where each variable appears as two literal nodes that
+exchange information through a flip operation. The variable-clause formulation used here keeps a single
+variable node and carries polarity through the separate channels $A^+$ and $A^-$. The two views are
+closely related in update pattern, both alternating clause-to-variable and variable-to-clause
+aggregation with a mechanism that distinguishes opposite polarities, but we do not claim a formal
+representational equivalence between the two state spaces.
+
+\paragraph{Relation to SATNet and SDP-based solvers.}
+The unit-vector relaxation we use is the one behind SDP approaches to SAT. SATNet~\cite{wang2019satnet}
+makes this explicit as a differentiable layer that solves the low-rank MAX-SAT SDP by coordinate
+descent~\cite{wang2017mixing} and learns the clause structure end to end. We differ in object and in
+question. SATNet builds a fixed SDP-solver layer and learns its coefficients, while we take an existing
+message-passing GNN and ask how much of it the primal-dual reading of the same relaxation explains, where
+that reading is exact, the scalar level, and where it breaks, the lift. The two are complementary: SATNet
+shows the low-rank SDP can be a working trainable solver, and we show that a trained SAT GNN can be read as
+a parametrized primal-dual iteration on the same relaxation, without being an SDP solver.
+
+\paragraph{The trained forward pass.}
+The trained network runs the lifted iteration for $T$ steps and then reads out an assignment and a
+satisfiability logit.
+\begin{center}
+\fbox{\parbox{0.92\linewidth}{\small
+\textbf{Input:} formula $(A^+,A^-)$, iterations $T$, embedding dim $d$.\\
+Initialize $X\in\mathbb{R}^{n\times d}$, $\Lambda\in\mathbb{R}^{m\times d}$ at random;\quad
+normalize rows of $X$.\\
+\textbf{for} $k=1,\dots,T$:\\
+\hspace*{1.5em} $\Lambda \leftarrow \big[\,\Lambda + A^{+}f_3(X)+A^{-}f_4(X)+\hat{B}\,\big]_+$
+\hfill (clause / dual update)\\
+\hspace*{1.5em} $X \leftarrow \Norm\big(X + A^{+\top}f_1(\Lambda)+A^{-\top}f_2(\Lambda)\big)$
+\hfill (variable / primal update)\\
+\textbf{return} assignment logits $W_a X$, satisfiability logit from pooled $X$.\\[0.3em]
+Decode $p_i=\sigma(\cdot)$, set $x_i=2p_i-1$, round to $\sign$. Residual
+$r_j=(2-|c_j|)-(A^+x-A^-x)_j$.
+}}
+\end{center}
+
+\section{Experimental findings}
+
+We report four results. Unless stated otherwise, they are multi-seed on SR40, a Selsam-random
+distribution~\cite{selsam2019neurosat} with $3$ to $40$ variables, and on random 3-SAT at the
+clause-to-variable ratio $4.26$,
+which is the hard region near the satisfiability phase transition. The metric \emph{sat-accuracy} is the
+fraction of satisfiable formulas for which the decoded single-pass assignment satisfies every clause.
+The metric \emph{gap} is the mean number of unsatisfied clauses.
+
+\paragraph{A residual auxiliary loss improves solving.}
+We add to the clause objective a penalty on the decoded feasibility residual,
+$\lambda\sum_j[\,r_j(p)\,]_+^2$ with
+$r_j(p)=(2-|c_j|)-\sum_{i\in c_j^+}(2p_i-1)+\sum_{i\in c_j^-}(2p_i-1)$. The gradient of this term flows
+through the predicted probabilities $p_i$. Across five seeds, reported at the final epoch, the term
+raises sat-accuracy on both distributions: on SR40 from $0.369\pm0.061$ to $0.510\pm0.023$ at weight
+$0.25$, with the gap unchanged within error, and on 3-SAT at the phase transition from $0.121\pm0.025$ to
+$0.210\pm0.023$ at weight $0.5$. The two distributions prefer different weights, lower on SR40 and higher
+on 3-SAT, but the gain is disjoint from the baseline in both cases. The same residual used \emph{alone}
+is not a useful objective: at the indifferent point $p\equiv\tfrac12$ every $r_j=2-|c_j|\le -1<0$, so the
+penalty and its gradient vanish regardless of the truth values. The residual is exact on the Boolean cube
+and flat in the relaxed interior, so it improves training only as an auxiliary, once a clause term pushes
+the predictions toward the cube.
+
+\paragraph{Training turns the iteration into a converging system with solution attractors.}
+We treat the iteration as a discrete dynamical system $z_{t+1}=f_\theta(z_t)$ whose state is the pair of
+variable and clause embeddings. Its fixed points are the configurations the iteration settles to, and a
+satisfying assignment corresponds to a fixed point with gap zero. We measure two quantities over
+iterations: the velocity $\|X_t-X_{t-1}\|$, which is the fixed-point residual and goes to zero exactly
+when the state stops moving, and the gap. The unparametrized operator lowers the gap, then the gap
+rebounds and the velocity settles to a nonzero plateau, so the state keeps moving and does not reach a
+fixed point: the dynamics orbit rather than converge. The trained network converges, the velocity decays
+toward zero, and the gap decreases to near zero on the same formulas (Figure~\ref{fig:conv}). This is the
+behavior of a damped iteration settling toward a fixed point, observed empirically. We do not establish a
+contraction constant. The
+solution-diversity result above is the complementary observation on the same system: under varied
+initial conditions the trained iteration reaches many distinct gap-zero fixed points, so the solutions
+are distinct attractors rather than one basin.
+
+\paragraph{The scalar scheme solves, and the lift is what breaks the unparametrized operator.}
+Before adding learning, we ask what the unparametrized operator does on its own when run as a solver, with
+many random restarts and the best iterate decoded over the run rather than the last. On SR40 satisfiable
+formulas binned by number of variables, the scalar scheme $d=1$, where the derivation is exact, solves
+nearly all small formulas, $100\%$ up to six variables and $63\%$ at sixteen to twenty, and degrades
+gracefully with size. Raising the embedding dimension lowers the solve-rate monotonically at every size,
+$d=1\gg d=4\gg d=16\gg d=64$ (Figure~\ref{fig:lift}, three seeds). Two controlled diagnostics locate the
+cause. First, if we initialize the operator at a known satisfying assignment and ask whether it stays, the
+scalar and low-dimensional operator holds the solution as a fixed point once the clause offset is the exact
+$2-|c_j|$, while on SR40, whose clauses range up to twenty-six literals, the lift breaks stationarity at
+$d=64$. On 3-SAT, where every clause has three literals and the residual stays small, the planted solution
+remains a fixed point at every dimension we tested, so this stationarity loss is a property of large mixed
+clauses interacting with the lift, not of dimension alone. Second, at a dimension where the plain operator
+fails on SR40, driving the dual from the decoded scalar residual restores solving, whereas rescaling the
+dual step by $\sqrt{d}$ does not. The failure is therefore the one Section~4 predicts: the per-coordinate embedding
+residual is not the satisfaction residual, so the unparametrized lifted iteration loses the signal as $d$
+grows. This reframes the spectrum result below. The fixed template does not solve at the dimension the
+network uses not because the primal-dual scheme cannot solve SAT, it can at $d=1$, but because the lift it
+needs for a smooth high-dimensional iteration destroys the satisfaction signal unless the maps are learned.
+Table~\ref{tab:sizespectrum} reports this as sat-accuracy resolved by instance size, against a random
+$\pm1$ baseline given the same restart budget. The baseline is necessary because a small satisfiable formula
+is solved by chance with non-trivial probability, so accuracy on the smallest formulas is mostly the budget,
+not the method. Random solving falls to $0.27$ by ten variables and to zero by twenty, and read against it
+the scalar operator at $d=1$ solves well past chance with no learned weights, the exact-offset scalar solves
+to forty variables, raising the dimension drives the bare operator back toward the random level, and the
+trained network at $d=64$ recovers solving across all sizes.
+
+\begin{table}[t]
+\centering
+\caption{Sat-accuracy by instance size on SR40 satisfiable formulas, from a random baseline through the
+unparametrized operator to the trained network, best-iterate decoding with the \emph{same} restart budget on
+every method. The first column is the reference: uniform random $\pm1$ assignments, best of the same number
+of restarts. It reads the budget itself, a small satisfiable formula is solved by chance with a non-trivial
+probability ($0.90$ at three to six variables with $64$ restarts), so accuracy on the smallest formulas is
+mostly the budget, not the method, and the random column is what makes the rest interpretable: it falls to
+$0.27$ by ten variables and to zero by twenty, so every entry above it from there on is real solving. Against
+that reference, the scalar $d=1$ operator, where the derivation is exact, solves with no learned weights well
+past the random level (for example $0.83$ versus $0.02$ at eleven to fifteen variables), and with the exact
+per-clause offset $2-|c_j|$ ($d=1^\star$) it solves to forty variables. Raising the embedding dimension $d$
+collapses the bare operator back toward the random level, and the trained network ($d=64$, the MLP rung)
+recovers solving across all sizes. This is the size-resolved view behind the single $d=64$ column of
+Table~\ref{tab:spectrum}: the zeros there are the high-dimensional bare operator, not the primal-dual scheme.
+Error bars are standard deviations: for the random baseline and the operator over three restart seeds, and
+for the trained network over two independently trained checkpoints, which agree across the range and widen
+only at the hardest bin. Formula counts per bin range from $156$ to $200$. The trained network at $32$
+restarts matches it at $64$ within one to two points per bin, so its advantage is not a larger restart
+budget. Mean gap by size is in Figure~\ref{fig:lift}.}
+\label{tab:sizespectrum}
+\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{lccccccc}
+\toprule
+& random & \multicolumn{5}{c}{unparametrized operator} & trained\\
+\cmidrule(lr){3-7}
+size (vars) & $\pm1$ & $d=1$ & $d=1^\star$ & $d=4$ & $d=16$ & $d=64$ & GNN $d=64$\\
+\midrule
+3--6   & 0.897\,$\pm$\,.019 & 1.000\,$\pm$\,.000 & 1.000\,$\pm$\,.000 & 1.000\,$\pm$\,.000 & 0.972\,$\pm$\,.008 & 0.923\,$\pm$\,.019 & 0.995\,$\pm$\,.001\\
+7--10  & 0.267\,$\pm$\,.024 & 0.990\,$\pm$\,.003 & 1.000\,$\pm$\,.000 & 0.855\,$\pm$\,.012 & 0.514\,$\pm$\,.019 & 0.325\,$\pm$\,.026 & 0.967\,$\pm$\,.000\\
+11--15 & 0.017\,$\pm$\,.013 & 0.833\,$\pm$\,.010 & 1.000\,$\pm$\,.000 & 0.459\,$\pm$\,.005 & 0.078\,$\pm$\,.007 & 0.025\,$\pm$\,.010 & 0.914\,$\pm$\,.015\\
+16--20 & 0.004\,$\pm$\,.003 & 0.643\,$\pm$\,.022 & 1.000\,$\pm$\,.000 & 0.258\,$\pm$\,.017 & 0.011\,$\pm$\,.008 & 0.004\,$\pm$\,.003 & 0.937\,$\pm$\,.028\\
+21--30 & 0.000\,$\pm$\,.000 & 0.225\,$\pm$\,.004 & 0.968\,$\pm$\,.005 & 0.058\,$\pm$\,.005 & 0.000\,$\pm$\,.000 & 0.000\,$\pm$\,.000 & 0.879\,$\pm$\,.023\\
+31--40 & 0.000\,$\pm$\,.000 & 0.032\,$\pm$\,.005 & 0.923\,$\pm$\,.021 & 0.005\,$\pm$\,.004 & 0.000\,$\pm$\,.000 & 0.000\,$\pm$\,.000 & 0.822\,$\pm$\,.071\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+A parametrization spectrum locates where the learned repair happens. We hold the bipartite aggregation, the
+ReLU dual, and the normalized primal fixed, and we change only the maps $f_1,\dots,f_4$, from a fixed
+template, to learnable scalar step sizes, to a learnable per-dimension diagonal gain, to the full 2-layer
+MLPs. Table~\ref{tab:spectrum} shows that at the embedding dimension the network uses, $d=64$, the template,
+scalar, and diagonal variants lower the gap below that of a uniform random assignment but never solve a
+single formula, while solving appears only at the nonlinear MLP rung. This is a statement about the
+high-dimensional regime, not about the scheme: at $d=1$ the scalar operator does solve, as the size-resolved
+comparison of Table~\ref{tab:sizespectrum} makes explicit. The drop in gap shows the linear rungs do reduce
+violations, so the failure to solve is not a failure to make progress. The
+linear and diagonal rungs are exactly the ones that preserve the primal-dual structure and in which the
+clause state keeps a multiplier reading, and they converge to non-solving fixed points. Solving appears
+only once the maps are nonlinear, which is also where that exact structure is left. Training the template
+therefore reshapes its fixed-point landscape, and it does so by leaving the linear regime, not by tuning
+a step size within it.
+
+\paragraph{The embedding dimension the trained network needs sits at the low-rank SDP scale.}
+Section~4 argued from the Barvinok-Pataki bound that the embedding width should be a principled scale,
+$d=O(\sqrt{m})$, rather than a free hyperparameter. We test this rather than only cite it. We train the
+full network at a range of embedding dimensions on SR40, where the mean clause count gives
+$\sqrt{2m}\approx 21$, and we record both solving and the assignment-probe selectivity of
+Figure~\ref{fig:probe} (Figure~\ref{fig:dimsweep}, two seeds). Solving is near zero below
+$d\approx 16$, climbs as $d$ enters the low-rank regime around the $\sqrt{2m}$ scale, and peaks at
+$d=64$. The assignment representation, in contrast, is already substantially decodable by $d=4$, so a
+low-dimensional embedding encodes which way to set each variable well before it can route that signal
+into a satisfying assignment. We read the scale as an order, not a tight law: the best width here,
+$d=64$, is a few times $\sqrt{2m}$, and $d=128$ overfits at this training budget, so the bound predicts
+that $d$ must grow into the low-rank regime, not the precise optimum. This is the dimension trend whose
+endpoint the unparametrized operator could not use, now measured for the trained network: solving needs
+the lift, and it appears once the width reaches the relaxation's low-rank scale.
+
+\begin{table}[t]
+\centering
+\caption{Parametrization spectrum from the fixed template to the full network, three seeds, 40 epochs,
+$d=64$. The gap is the mean number of unsatisfied clauses, out of $230$ clauses on average for SR40 and
+$426$ for 3-SAT. The first row is a uniform random $\pm 1$ assignment, the natural zero-information
+reference: a clause of size $k$ is unsatisfied with probability $2^{-k}$, so the expected gap is
+$\sum_j 2^{-|c_j|}$, which matches a $200$-draw empirical estimate ($21.41\pm0.25$ and $53.24\pm0.37$).
+Every learned rung lowers the gap below random, and the fixed template already does, so the primal-dual
+aggregation reduces violations on its own. But solving, a decoded assignment that satisfies every clause
+(sat-accuracy $>0$), appears only at the nonlinear MLP rung on both distributions. The scalar and
+diagonal rungs preserve the linear primal-dual structure, lower the gap, and never solve a single formula
+\emph{at this $d=64$}. This is the high-dimensional regime: the unparametrized scalar scheme at $d=1$ solves
+small formulas (Table~\ref{tab:sizespectrum}), so the zeros here reflect the lift, not the scheme.}
+\label{tab:spectrum}
+\small
+\begin{tabular}{lccc@{\hskip 2.5em}cc}
+\toprule
+& & \multicolumn{2}{c}{SR40} & \multicolumn{2}{c}{3-SAT @ 4.26}\\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+rung & params & gap & sat-acc & gap & sat-acc\\
+\midrule
+random assignment     & 0     & 21.43 & 0.000 & 53.25 & 0.000\\
+\midrule
+template (fixed)      & 130   & 17.28 & 0.000 & 38.25 & 0.000\\
+scalar (learn $\alpha,\beta,\hat B$) & 196 & 14.34 & 0.000 & 30.69 & 0.000\\
+diagonal (per-dim gain) & 322 & 14.24 & 0.000 & 30.38 & 0.000\\
+MLP (the GNN)         & 33474 & \textbf{1.04} & \textbf{0.464} & \textbf{1.99} & \textbf{0.190}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\paragraph{A read-only dual head earns multiplier semantics.}
+Supervising the clause embeddings directly corrupts solving, because the clause state feeds back into
+the variable update at every iteration. We instead attach a separate dual head that branches off the
+clause embedding but is excluded from the recurrence, and we train it, with the residual detached, to
+align with the per-clause violation. Across three seeds on SR40 the head reaches a slackness ratio, the
+mean dual on violated clauses divided by the mean dual on satisfied clauses, of about
+$5\times 10^4$, up from about $1$ for an untrained head, while the primal sat-accuracy is unchanged
+within error ($0.708$ versus $0.699$). Feeding the same head's signal back into the variable update
+collapses solving to sat-accuracy $0.002$. The detached head improves no solving metric, by
+construction it cannot, and its value is that it provides a theory-aligned dual variable that satisfies
+complementary slackness and can be inspected. There is a middle path between the detached head and the
+collapsing raw coupling. If the dual head instead emits a per-clause gate in $(0,1)$ that modulates the
+clause-to-variable message, with the slackness gradient kept on the head only, the dual influences the
+primal through a bounded learned signal rather than an unbounded additive one. Across three seeds on SR40
+this gated dual does not collapse solving, it keeps a slackness ratio of several hundred, and its
+sat-accuracy ($0.504\pm0.013$) is at least as high as the no-coupling control ($0.454\pm0.039$). A
+supervised dual can therefore be placed back in the solving loop without destabilizing it, provided the
+coupling is bounded. We report this as a controlled demonstration rather than an accuracy claim, since it
+is shown on one distribution with three seeds.
+
+\paragraph{What an unsupervised clause objective installs in the embeddings.}
+The network here is trained \emph{without} assignment labels: its loss is the clause objective and the
+residual penalty, so it is only pushed to satisfy clauses, never shown which value each variable should
+take in a solution. We ask what its representation nonetheless contains by probing. We freeze the
+embeddings and train a linear classifier to read a target property. We keep the probe linear so a high
+accuracy reflects what the representation makes linearly available rather than the probe's own
+capacity~\cite{belinkov2022probing}, and we pair every probe with a control task, the same inputs relabeled
+at random, reporting selectivity, the balanced probe accuracy minus the balanced control accuracy,
+following the control-task design of Hewitt and Liang~\cite{hewitt2019control}. The train and test
+formulas are disjoint, the split is by formula so no node of a test formula is used to train the probe,
+which rules out the probe exploiting per-formula idiosyncrasies. The load-bearing control
+is an untrained network at random initialization: if its embeddings already decoded a property, training
+would add nothing.
+
+Two readings are the result. First, a property the model is never supervised on becomes decodable: whether
+a variable is a \emph{backbone}, forced to one value in every satisfying assignment, is read from the
+variable embedding at selectivity $0.25$ after training against $0.03$ at initialization. The backbone is a
+property of the entire solution set, and no assignment, let alone the solution set, is a training target,
+so the probe is not re-deriving a supervised label. Second, a specific satisfying assignment is decodable
+at $0.33$ after training against $0.08$ at initialization, so the unsupervised objective commits the
+embedding to one assignment rather than only lowering a clause count. Both rise across message-passing
+iterations and saturate (Figure~\ref{fig:probeiter}), so the representation of the solution sharpens as the
+iteration proceeds (Figure~\ref{fig:probe}). Two readings are weaker. Whether a clause is satisfied
+under the decoded assignment is decodable from the clause embedding at $0.35$, but it is decodable at $0.37$
+in the untrained network too, so it is largely fixed by the input and the decoded assignment rather than
+learned. Clause length, a property of the input, is read at $0.45$ from any model as a positive control.
+A probe measures decodability, not whether the network uses the information, but the contrast with the
+untrained model shows that on SR40 an unsupervised clause objective installs a linearly readable
+representation of the backbone and of a satisfying assignment, the satisfaction-aligned signal that the
+unparametrized lifted operator lacks, without ever being given either as a label. This installation effect
+is specific to SR40 and its mixed clause sizes. On random 3-SAT at the phase transition the same probe finds
+the assignment already decodable from an untrained network at selectivity $0.18$, and training adds only
+about $0.02$ to $0.06$, against the $0.26$ it adds on SR40, with the backbone gap likewise falling from
+$0.24$ to about $0.03$. The cross-distribution statement is therefore the weaker one, that the assignment is
+linearly decodable from the embeddings, rather than that training is what installs it. The same probe
+along the parametrization spectrum locates where this representation appears: the assignment is at chance
+on the template, scalar, and diagonal rungs, all selectivity below $0.10$, and jumps to $0.27$ at the
+nonlinear MLP rung, the same rung at which solving appears in Table~\ref{tab:spectrum}. The spectrum, the
+lift, and the probe are then one transition seen three ways: the readable satisfaction-aligned
+representation appears exactly where the maps become nonlinear, which is where the operator starts to
+solve and where the exact primal-dual structure is left.
+
+\paragraph{The clause embedding carries some unsatisfiable-core information, mostly clause length plus a small learned part.}
+The assignment probe could be read as the network decoding its own objective, since a model pushed to
+satisfy clauses must represent a satisfying configuration. We therefore probe a property with no such
+shortcut, on the clause side: on \emph{unsatisfiable} formulas there is no satisfying assignment to read
+off. We label each clause by whether it belongs to a minimal unsatisfiable subset, computed with a
+deletion-based extractor, and probe the clause embedding for this membership, which is never a training
+target. The trained network's clause embedding decodes it at balanced accuracy $0.80$, rising from $0.69$
+across message passing (Figure~\ref{fig:unsatcore}). Most of this is a trivial structural cue, not a deep
+representation: clauses in a minimal core are shorter on average, mean length $2.84$ against $4.47$, and a
+probe on clause length alone already reaches $0.73$. The part that is not length is small but real. The
+untrained network, which sees the same clause lengths, stays flat at the length baseline across iterations
+($0.71$ to $0.73$), while the trained network rises about $0.07$ above it, so message passing adds a modest
+amount of which-clauses-are-jointly-unsatisfiable structure beyond clause length. We read this as weak
+clause-side evidence, the counterpart of the backbone result, that the clause state carries some
+binding-constraint information of the kind the dual variables represent, measured without any satisfying
+assignment in play. The same pattern, a rise above a flat untrained network that stays at the length
+baseline, repeats on a second, independently trained checkpoint, where the trained gain over length is
+$0.04$ rather than $0.08$, so the direction is robust across checkpoints while the size is modest and
+checkpoint-dependent. We do not claim the network represents the core well, only above the length cue.
+Unsatisfiable-core structure is useful enough that NeuroCore~\cite{selsam2019neurocore} trains a network to
+predict core membership and uses the prediction to steer a CDCL solver. Our setting is the opposite end: the
+network is never given cores, and we only ask whether a linear probe can read core membership from the
+embeddings it forms while learning to satisfy clauses.
+
+\paragraph{Solution diversity.}
+A satisfiable formula can have many satisfying assignments, and near the satisfiability threshold these
+solutions are known to split into well-separated clusters~\cite{mezard2002}, so reaching a broad rather than
+a collapsed set is a meaningful target. We collect the distinct assignments the
+trained network reaches under many randomized initializations and compare them to near-uniform samples
+from UniGen~\cite{chakraborty2015unigen}, an external SAT witness sampler, on twenty SR40 formulas chosen
+for having many solutions.
+Two questions matter: are the reached assignments real solutions, and do they spread across the solution
+space or collapse to one region. Figure~\ref{fig:diversity} answers both. Every assignment the network
+reports satisfies the formula. The network reaches fewer distinct solutions than the sampler, a mean of
+$20.3$ against $55.5$ per formula, recovering a median of $29\%$ of the sampled solutions. Its solutions
+spread across the solution space rather than collapsing to one region: the within-set pairwise-Hamming
+distributions overlap (Figure~\ref{fig:diversity}, left), though the network's spread is somewhat tighter
+than the sampler's, a per-formula Hamming ratio with median $0.75$. The reachable solution set is therefore
+a broad, if not exhaustive, slice of the solution space rather than a single corner. The comparison is
+restricted to
+SR40 with $n\le 40$, where exact sampling is tractable, and the sampler count is itself a sample, so we
+report the equal spread rather than the exact coverage fraction.
+
+\paragraph{Diversity is built by training, and the unsupervised objective builds more of it.}
+The static comparison above is an endpoint. Tracking it over training, with a checkpoint saved every epoch,
+shows where the diversity comes from and how it depends on the loss
+(Figure~\ref{fig:diversityepoch}, three seeds). An untrained network reaches essentially no satisfying
+fixed points. The count of distinct satisfying attractors and the fraction of restarts that reach a real
+solution both rise from near zero over training, so the solution set the iteration can reach is built by
+training rather than present at initialization. We compare two losses on the same architecture and schedule,
+the unsupervised clause objective against supervised cross-entropy to one fixed solver assignment. The
+unsupervised loss reaches more distinct solutions and a higher valid fraction in every cell. The effect is
+large in distribution on 3-SAT, a mean of $9.1$ against $4.2$ distinct solutions and a decoded gap of $0.08$
+against $0.25$, and present but modest on SR40, $5.0$ against $4.7$ with a valid fraction of $0.78$ against
+$0.71$. Pinning the model to one labeled assignment narrows the reachable set, whereas rewarding any
+satisfying configuration keeps the whole solution set as a target. The clearest cross-distribution effect is
+asymmetric. A network trained on SR40 keeps a low final-iteration velocity when evaluated on 3-SAT, so it
+still settles to fixed points, whereas a network trained on uniform 3-SAT does not settle on SR40, its
+velocity rising to three to six times its in-distribution value, the chattering non-convergence the
+convergence picture of Figure~\ref{fig:conv} predicts for an iteration outside its training regime. The
+mixed clause sizes of SR40 yield a more transferable solver than the uniform clause size of 3-SAT.
+
+\paragraph{The loss controls how concentrated the attractors become.}
+The count of distinct solutions does not say how the reachable set is distributed. We record, over many
+randomized initializations, which distinct solution each one settles to, and we summarize that landing
+distribution per epoch by its entropy and by the share of initializations that land in the single largest
+basin (Figure~\ref{fig:dominance}, three seeds). This distribution is conditional on valid satisfying
+landings, so at initialization it can be undefined, on 3-SAT the untrained model reaches essentially no valid
+solutions. Once valid solution attractors appear, the mass spreads across solutions, and how far it spreads
+is set by the loss. We compare three: the unsupervised clause objective, supervised cross-entropy to one
+fixed assignment, and a third that supervises toward the satisfying assignment nearest to the model's current
+prediction, recomputed at each step, which follows the model to its closest solution rather than pinning it
+to a fixed one. The unsupervised objective ends least concentrated on both distributions, with the highest
+landing entropy and the most distinct solutions, on 3-SAT $2.15$ bits and $10.0$ solutions against $0.96$ and
+$4.0$ for the fixed-assignment loss. The closest-assignment loss sits between the two on 3-SAT, $1.63$ bits
+and $6.8$ solutions, consistent with the reading that following the nearest solution reinforces the basin the
+model already prefers more than rewarding any solution does, but less than fixing one target. On 3-SAT the
+less concentrated landscape also needs fewer restarts to reach a fixed number of distinct solutions, the
+unsupervised loss reaching four distinct solutions in about $14$ restarts against $42$ for the fixed
+assignment. The restart-efficiency separation is clean on 3-SAT and within noise on SR40, where the solution
+sets are smaller and more tightly spaced.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{dominance_3sat.png}
+
+\caption{How concentrated the solution attractors become over training, on 3-SAT in distribution, mean and
+standard deviation over three seeds, one line per loss. \textbf{Top left:} the fraction of randomized
+initializations that reach any satisfying assignment. \textbf{Top right:} the entropy of the distribution
+over valid solution landings, higher means the valid landings spread across many solutions. \textbf{Bottom
+left:} the share of valid landings in the single largest basin, higher means one valid attractor dominates.
+\textbf{Bottom right:} the number of random restarts needed to reach four distinct valid solutions, lower is
+more efficient. The validity panel is essential because entropy and top-1 mass are conditional on valid
+landings. Once valid landings appear, the unsupervised clause objective (blue) ends least concentrated,
+supervision on one fixed assignment (orange) most, and the closest-assignment loss (green) between them.}
+\label{fig:dominance}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{diversity_epoch_seeds.png}
+\caption{Solution diversity and quality over training, in distribution, mean and standard deviation over
+three seeds. Solid is SR40, dashed is 3-SAT, blue is the unsupervised clause objective, orange is supervised
+cross-entropy to one fixed assignment. Left, the mean number of distinct satisfying attractors reached per
+formula under randomized initializations. Middle, the fraction of restarts that reach a real solution. Both
+rise from near zero, so the reachable solution set is built by training, and the unsupervised objective
+(blue) sits above supervision on a single assignment (orange) in every case. Right, the final-iteration
+velocity, the convergence signal of Figure~\ref{fig:conv}, which stays low in distribution.}
+\label{fig:diversityepoch}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.92\linewidth]{convergence_compare.png}
+\caption{Training shapes the iteration dynamics. The unparametrized primal-dual operator (red) lowers
+the gap, then the gap rebounds and the velocity holds a nonzero plateau, so it does not converge. The
+trained network (blue) damps: the velocity decays toward zero and the gap reaches near zero on the
+same 3-SAT formulas. The two systems use different per-iteration maps, so absolute velocity magnitudes
+are not directly comparable. The claim is the shape, a plateau against a decaying velocity. The trained
+network here was trained on SR40 and evaluated out of distribution on 3-SAT.}
+\label{fig:conv}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.96\linewidth]{lift_breaks_solver.png}
+\caption{The unparametrized operator as a solver, on SR40 satisfiable formulas binned by number of
+variables, with many restarts and best-iterate decoding, three seeds. \textbf{Left:} the scalar scheme
+$d=1$, where the derivation is exact, solves the small formulas and degrades gracefully with size, while raising
+the embedding dimension lowers the solve-rate at every size. \textbf{Right:} the same trend in the mean
+number of unsatisfied clauses. The fixed template does not fail to solve SAT, it solves at $d=1$, and the lift
+to high dimension is what the unparametrized iteration cannot use without learned maps.}
+\label{fig:lift}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.74\linewidth]{dim_sweep.png}
+\caption{The trained network against embedding dimension on SR40, two seeds, where the mean clause count
+gives the Barvinok-Pataki scale $\sqrt{2m}\approx 21$ (dashed). Solving (red) is near zero below
+$d\approx 16$, rises as $d$ enters the low-rank regime, and peaks at $d=64$, so the network needs $d$ to
+grow into the relaxation's low-rank scale rather than staying at $d=1$ or running to $d\gg m$. The
+assignment-probe selectivity (blue, the readout of Figure~\ref{fig:probe}) is already substantial by
+$d=4$, so the assignment is encoded at low width well before it can be routed into a satisfying
+assignment. The scale is an order, not a tight law: the optimum here is a few times $\sqrt{2m}$ and
+$d=128$ overfits at this training budget.}
+\label{fig:dimsweep}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{diversity_v2.png}
+\caption{Solution diversity of the trained network against UniGen, twenty SR40 formulas with many
+satisfying assignments. \textbf{Left:} within-set pairwise-Hamming distributions overlap, so the network's
+solutions spread across the space, with a somewhat tighter spread than the near-uniform samples.
+\textbf{Middle:} distinct solutions found per formula, below the diagonal, so the network reaches fewer
+than the sampler (one very solution-rich formula is held off-scale). \textbf{Right:} the network against
+itself, distinct solutions found versus number of restarts, which saturates. Every assignment the network
+reports satisfies the formula, checked directly by the gap rather than by membership in the sampler's set.}
+\label{fig:diversity}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\linewidth]{probe_compare.png}
+\caption{What a linear probe reads from the embeddings of a network trained \emph{without} assignment
+labels (clause objective plus residual penalty), balanced accuracy with the chance line at $0.5$, on the
+leak-free by-formula split. The gray bar is a \emph{control}: the same probe on an untrained random
+network, which measures the decodability available before any training, so the claim is the
+trained-minus-untrained gap rather than which bar is taller. \textbf{Left, learned:} whether a variable is
+\textsc{true} in a solution and whether it is a backbone, forced in every solution, are near chance in the
+untrained network and jump to $0.83$ and $0.75$ after training (red arrows). Neither is a training target,
+the model only sees the clause objective, so the unsupervised iteration builds a representation of the
+solution and its forced variables rather than re-deriving a supervised label. \textbf{Right, control:}
+whether a clause is satisfied under the decoded assignment, and clause length, are input-derivable, so they
+are high with or without training and the untrained net even matches or exceeds the trained net, the
+expected null. The contrast shows the learned signal on the left is specific to the solution, not a general
+rise in decodability.}
+\label{fig:probe}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.78\linewidth]{probe_selectivity.png}
+\caption{When the information becomes readable. Probe selectivity at each message-passing iteration for the
+trained network. The variable-side readings, the assignment and the backbone, rise across iterations and
+saturate, so the representation of the solution sharpens as the iteration proceeds. Clause length is read
+from the first iteration as it is an input property.}
+\label{fig:probeiter}
+\end{figure}
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=0.74\linewidth]{unsatcore_probe.png}
+\caption{Probing the clause embedding for minimal-unsatisfiable-core membership on $100$ unsatisfiable
+SR40 formulas, balanced accuracy, by-formula split. Most of the decodability is clause length: core clauses
+are shorter, and a probe on length alone reaches $0.73$ (orange). The trained network (blue) rises to
+$0.80$, about $0.07$ above that, while the untrained network (gray), which sees the same lengths, stays flat
+at the length baseline. The small trained-versus-untrained gap is the learned, beyond-length part, measured
+without any satisfying assignment to read it from. We read it as weak clause-side evidence, not a strong
+core representation.}
+\label{fig:unsatcore}
+\end{figure}
+
+\clearpage
+\section{Limitations and points of non-equivalence}
+
+The exact feasibility-detecting derivation stops with the scalar scheme of Section~3. The lift to unit
+vectors has a derivation as the low-rank factorization of the unit-vector relaxation, but the specific row-normalized
+message-passing update we run is one iteration on that relaxation, not the unique or a guaranteed solver
+of it: it is not the convex primal-dual algorithm of the SDP, and entry-wise nonnegativity of the lifted
+dual and row normalization after each update are choices, not consequences of a uniqueness theorem. After
+the maps $f_1,\dots,f_4$ are learned and nonlinear, the clause embeddings are no longer exact Lagrange
+multipliers. They still aggregate clause residual
+information and send it back toward variables, but that is an interpretation, not a preserved
+optimization identity. The network is trained against a task loss, not against the Lagrangian. Standard
+convergence results from convex primal-dual theory do not apply, already at the scalar level because of
+the binary constraint, and more so after lifting and learned transformations, so claims about
+stabilization or improved convergence should be read as empirical unless separately proved. Recovering a
+Boolean assignment from the embeddings requires a rounding step that is outside the update. The probes
+measure what is linearly decodable, not what the network uses. We tried to turn decodability into use by
+steering the variable embeddings along the fitted assignment direction during the iteration, and the effect
+on the decoded output was at most weak and was washed out by the unit-norm normalization and
+re-equilibration, so we report the probes as decodability only.
+
+\paragraph{Reproducibility.}
+The repository releases the unparametrized operator, the parametrization spectrum, the residual
+auxiliary loss, the read-only dual head, and the three diagnostics used above: the feasibility residual,
+the velocity, and the slackness ratio. The residual-sign property and the backward-compatibility of the
+supervision mode are checked in the test suite, and the numbers reported here are reproducible from the
+provided scripts.
+
+\begin{thebibliography}{10}
+
+\bibitem{selsam2019neurosat}
+D.~Selsam, M.~Lamm, B.~B\"unz, P.~Liang, L.~de~Moura, and D.~L. Dill.
+\newblock Learning a {SAT} solver from single-bit supervision.
+\newblock In \emph{International Conference on Learning Representations (ICLR)}, 2019.
+
+\bibitem{goemans1995}
+M.~X. Goemans and D.~P. Williamson.
+\newblock Improved approximation algorithms for maximum cut and satisfiability problems using semidefinite programming.
+\newblock \emph{Journal of the ACM}, 42(6):1115--1145, 1995.
+
+\bibitem{burer2003}
+S.~Burer and R.~D.~C. Monteiro.
+\newblock A nonlinear programming algorithm for solving semidefinite programs via low-rank factorization.
+\newblock \emph{Mathematical Programming}, 95(2):329--357, 2003.
+
+\bibitem{barvinok1995}
+A.~I. Barvinok.
+\newblock Problems of distance geometry and convex properties of quadratic maps.
+\newblock \emph{Discrete \& Computational Geometry}, 13(2):189--202, 1995.
+
+\bibitem{pataki1998}
+G.~Pataki.
+\newblock On the rank of extreme matrices in semidefinite programs and the multiplicity of optimal eigenvalues.
+\newblock \emph{Mathematics of Operations Research}, 23(2):339--358, 1998.
+
+\bibitem{wang2019satnet}
+P.-W. Wang, P.~L. Donti, B.~Wilder, and J.~Z. Kolter.
+\newblock {SATNet}: Bridging deep learning and logical reasoning using a differentiable satisfiability solver.
+\newblock In \emph{International Conference on Machine Learning (ICML)}, pages 6545--6554, 2019.
+
+\bibitem{wang2017mixing}
+P.-W. Wang, W.-C. Chang, and J.~Z. Kolter.
+\newblock The mixing method: low-rank coordinate descent for semidefinite programming with diagonal constraints.
+\newblock arXiv:1706.00476, 2017.
+
+\bibitem{hewitt2019control}
+J.~Hewitt and P.~Liang.
+\newblock Designing and interpreting probes with control tasks.
+\newblock In \emph{Conference on Empirical Methods in Natural Language Processing (EMNLP-IJCNLP)}, pages 2733--2743, 2019.
+
+\bibitem{belinkov2022probing}
+Y.~Belinkov.
+\newblock Probing classifiers: Promises, shortcomings, and advances.
+\newblock \emph{Computational Linguistics}, 48(1):207--219, 2022.
+
+\bibitem{chakraborty2015unigen}
+S.~Chakraborty, D.~J. Fremont, K.~S. Meel, S.~A. Seshia, and M.~Y. Vardi.
+\newblock On parallel scalable uniform {SAT} witness generation.
+\newblock In \emph{Tools and Algorithms for the Construction and Analysis of Systems (TACAS)}, pages 304--319, 2015.
+
+\bibitem{boumal2016}
+N.~Boumal, V.~Voroninski, and A.~Bandeira.
+\newblock The non-convex {Burer-Monteiro} approach works on smooth semidefinite programs.
+\newblock In \emph{Advances in Neural Information Processing Systems (NeurIPS)}, pages 2765--2773, 2016.
+
+\bibitem{ocarroll2022}
+L.~O'Carroll, V.~Srinivas, and A.~Vijayaraghavan.
+\newblock The {Burer-Monteiro} {SDP} method can fail even above the {Barvinok-Pataki} bound.
+\newblock arXiv:2211.12389, 2022.
+
+\bibitem{selsam2019neurocore}
+D.~Selsam and N.~Bj\"orner.
+\newblock Guiding high-performance {SAT} solvers with unsat-core predictions.
+\newblock In \emph{Theory and Applications of Satisfiability Testing (SAT)}, LNCS 11628, pages 336--353, 2019.
+
+\bibitem{mezard2002}
+M.~M\'ezard, G.~Parisi, and R.~Zecchina.
+\newblock Analytic and algorithmic solution of random satisfiability problems.
+\newblock \emph{Science}, 297(5582):812--815, 2002.
+
+\end{thebibliography}
+
+\end{document}
